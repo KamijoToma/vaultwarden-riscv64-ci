@@ -1,0 +1,205 @@
+name: Build Vaultwarden riscv64
+
+on:
+  schedule:
+    # Daily check at 06:23 UTC (avoid top-of-hour spike)
+    - cron: '23 6 * * *'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Vaultwarden version (e.g. 1.35.8). Leave empty for latest.'
+        required: false
+        type: string
+      force:
+        description: 'Force rebuild even if release exists'
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build.yml'
+      - 'vaultwarden-riscv64/Dockerfile.builder'
+
+env:
+  DOCKER_BUILDKIT: 1
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # ── Version Detection ──────────────────────────────────────
+      - name: Determine Vaultwarden version
+        id: version
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ -n "${{ inputs.version }}" ]; then
+            VERSION="${{ inputs.version }}"
+          else
+            VERSION=$(curl -sfL https://api.github.com/repos/dani-garcia/vaultwarden/releases/latest | jq -r '.tag_name')
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Vaultwarden version: $VERSION"
+
+          if [ "${{ inputs.force }}" = "true" ]; then
+            echo "Force rebuild requested"
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          elif gh release view "$VERSION" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "Release $VERSION already exists, skipping"
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Detect latest Web Vault version
+        if: steps.version.outputs.should_build == 'true'
+        id: webvault
+        run: |
+          WV_RELEASE=$(curl -sfL https://api.github.com/repos/dani-garcia/bw_web_builds/releases/latest)
+          WV_VERSION=$(echo "$WV_RELEASE" | jq -r '.tag_name')
+          WV_URL=$(echo "$WV_RELEASE" | jq -r '.assets[] | select(.name | test("\\.tar\\.gz$"; "s")) | select(.name | test("\\.asc$") | not) | .browser_download_url' | head -1)
+          echo "version=$WV_VERSION" >> "$GITHUB_OUTPUT"
+          echo "download_url=$WV_URL" >> "$GITHUB_OUTPUT"
+          echo "Web Vault version: $WV_VERSION"
+
+      # ── Build Environment ──────────────────────────────────────
+      - name: Set up Docker Buildx
+        if: steps.version.outputs.should_build == 'true'
+        uses: docker/setup-buildx-action@v3
+
+      - name: Cache Docker layers
+        if: steps.version.outputs.should_build == 'true'
+        uses: actions/cache@v4
+        with:
+          path: /tmp/.buildx-cache
+          key: docker-builder-${{ hashFiles('vaultwarden-riscv64/Dockerfile.builder') }}
+          restore-keys: docker-builder-
+
+      - name: Build cross-compile image
+        if: steps.version.outputs.should_build == 'true'
+        working-directory: vaultwarden-riscv64
+        run: |
+          docker buildx build \
+            --load \
+            --cache-from type=local,src=/tmp/.buildx-cache \
+            --cache-to type=local,dest=/tmp/.buildx-cache-new,mode=max \
+            -t vaultwarden-builder \
+            -f Dockerfile.builder .
+          # Prevent cache growth
+          rm -rf /tmp/.buildx-cache
+          mv /tmp/.buildx-cache-new /tmp/.buildx-cache
+
+      # ── Cross Compilation ──────────────────────────────────────
+      - name: Cross-compile Vaultwarden
+        if: steps.version.outputs.should_build == 'true'
+        run: |
+          mkdir -p out
+          docker run --rm \
+            -v "$PWD/out:/out" \
+            vaultwarden-builder \
+            bash -lc '
+              set -euo pipefail
+
+              echo "=== Toolchain info ==="
+              rustc --version
+              rustup target list --installed | grep riscv64
+
+              echo "=== Cloning Vaultwarden ${{ steps.version.outputs.version }} ==="
+              git clone --depth 1 --branch ${{ steps.version.outputs.version }} \
+                https://github.com/dani-garcia/vaultwarden.git
+
+              cd vaultwarden
+
+              echo "=== Installing target for project toolchain ==="
+              rustup target add riscv64gc-unknown-linux-musl
+
+              echo "=== Building ==="
+              CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static" \
+              cargo build --release \
+                --target riscv64gc-unknown-linux-musl \
+                --features sqlite,vendored_openssl
+
+              cp target/riscv64gc-unknown-linux-musl/release/vaultwarden /out/vaultwarden
+              musl-strip /out/vaultwarden || true
+              echo "=== Build complete ==="
+            '
+
+      - name: Verify binary
+        if: steps.version.outputs.should_build == 'true'
+        run: |
+          echo "--- file output ---"
+          file out/vaultwarden
+          echo "--- verification ---"
+          file out/vaultwarden | grep -q 'RISC-V' \
+            || { echo "ERROR: Not a RISC-V binary!"; exit 1; }
+          file out/vaultwarden | grep -q 'statically linked' \
+            || { echo "ERROR: Not statically linked!"; exit 1; }
+          ls -lh out/vaultwarden
+
+      # ── Package Release Artifacts ──────────────────────────────
+      - name: Download and package Web Vault
+        if: steps.version.outputs.should_build == 'true'
+        run: |
+          curl -sL -o web-vault.tar.gz "${{ steps.webvault.outputs.download_url }}"
+          mkdir -p out/web-vault-content
+          tar -xzf web-vault.tar.gz -C out/web-vault-content
+          # Repackage: the tar contains a web-vault/ subdirectory, flatten it
+          (cd out/web-vault-content/web-vault && tar -czf "$GITHUB_WORKSPACE/out/web-vault.tar.gz" .)
+          rm -rf out/web-vault-content web-vault.tar.gz
+
+      - name: Prepare release files
+        if: steps.version.outputs.should_build == 'true'
+        working-directory: out
+        run: |
+          cp "$GITHUB_WORKSPACE/vaultwarden-riscv64/runtime/Dockerfile" Dockerfile.runtime
+          cp "$GITHUB_WORKSPACE/vaultwarden-riscv64/deploy.sh" deploy.sh
+          chmod +x deploy.sh
+          sha256sum vaultwarden web-vault.tar.gz Dockerfile.runtime deploy.sh > sha256sums.txt
+          echo "--- sha256sums ---"
+          cat sha256sums.txt
+
+      # ── Publish Release ────────────────────────────────────────
+      - name: Create GitHub Release
+        if: steps.version.outputs.should_build == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.version }}
+          name: Vaultwarden ${{ steps.version.outputs.version }} (riscv64)
+          body: |
+            Vaultwarden **${{ steps.version.outputs.version }}** for RISC-V 64-bit, statically linked.
+
+            | Component | Version |
+            |-----------|---------|
+            | Vaultwarden | ${{ steps.version.outputs.version }} |
+            | Web Vault | ${{ steps.webvault.outputs.version }} |
+            | Target | `riscv64gc-unknown-linux-musl` |
+
+            Built from [dani-garcia/vaultwarden @ ${{ steps.version.outputs.version }}](https://github.com/dani-garcia/vaultwarden/releases/tag/${{ steps.version.outputs.version }})
+
+            ## Quick Deploy
+
+            ```bash
+            # Download release assets, then:
+            scp vaultwarden web-vault.tar.gz Dockerfile.runtime deploy.sh debian@<device>:/tmp/
+            ssh debian@<device> 'bash /tmp/deploy.sh'
+            ```
+
+            ## Manual Deploy
+
+            See `deploy.sh` for step-by-step instructions.
+          files: |
+            out/vaultwarden
+            out/web-vault.tar.gz
+            out/Dockerfile.runtime
+            out/deploy.sh
+            out/sha256sums.txt
+
+      - name: Build skipped
+        if: steps.version.outputs.should_build == 'false'
+        run: |
+          echo "No new Vaultwarden release found. Current: ${{ steps.version.outputs.version }}"

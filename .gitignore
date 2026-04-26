@@ -1,0 +1,18 @@
+# Build artifacts
+vaultwarden-riscv64/out/
+*.tar.gz
+*.zip
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Editor
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+
+# Claude
+.claude/
