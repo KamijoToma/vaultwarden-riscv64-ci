@@ -18,30 +18,37 @@ rm -rf out
 mkdir -p out
 
 docker run --rm \
+  -e "VAULTWARDEN_VERSION=${VAULTWARDEN_VERSION}" \
   -v "$PWD/out:/out" \
   "${IMAGE_NAME}" \
-  bash -lc "
+  bash -lc '
     set -euo pipefail
 
-    git clone --depth 1 --branch ${VAULTWARDEN_VERSION} \
+    git clone --depth 1 --branch "${VAULTWARDEN_VERSION}" \
       https://github.com/dani-garcia/vaultwarden.git
 
     cd vaultwarden
 
-    # Vaultwarden's rust-toolchain.toml specifies channel = "1.95.0"
+    # Vaultwarden rust-toolchain.toml may specify a newer Rust channel
     # which triggers rustup to install a new toolchain without the target.
     # Install the target for whatever toolchain is active here.
     rustup target add riscv64gc-unknown-linux-musl
 
+    FEATURES="sqlite"
+    if grep -qE "^vendored_openssl[[:space:]]*=" Cargo.toml; then
+      FEATURES="sqlite,vendored_openssl"
+    fi
+
+    echo "=== Building (features: ${FEATURES}) ==="
     CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static" \
     cargo build --release \
       --target riscv64gc-unknown-linux-musl \
-      --features sqlite,vendored_openssl
+      --features "${FEATURES}"
 
     cp target/riscv64gc-unknown-linux-musl/release/vaultwarden /out/vaultwarden
 
     musl-strip /out/vaultwarden || true
-  "
+  '
 
 file out/vaultwarden
 

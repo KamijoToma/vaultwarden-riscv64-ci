@@ -118,11 +118,16 @@ jobs:
               echo "=== Installing target for project toolchain ==="
               rustup target add riscv64gc-unknown-linux-musl
 
-              echo "=== Building ==="
+              FEATURES="sqlite"
+              if grep -qE "^vendored_openssl[[:space:]]*=" Cargo.toml; then
+                FEATURES="sqlite,vendored_openssl"
+              fi
+
+              echo "=== Building (features: ${FEATURES}) ==="
               CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static" \
               cargo build --release \
                 --target riscv64gc-unknown-linux-musl \
-                --features sqlite,vendored_openssl
+                --features "${FEATURES}"
 
               cp target/riscv64gc-unknown-linux-musl/release/vaultwarden /out/vaultwarden
               musl-strip /out/vaultwarden || true
